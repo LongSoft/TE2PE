@@ -10,9 +10,6 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS “AS IS” AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-// I don't know any machine with 64-bit PEI, so only 32-bit images are supported right now
-// If you've found 64-bit TE file, please open the issue on project's GitHub repo
-
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -25,18 +22,20 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS “AS IS” 
 #define UINT16 uint16_t
 #define UINT32 uint32_t
 #define UINT64 uint64_t
-#define UINTN  unsigned long
-#define VOID   void
 
-// Only I386 images are supported now
-#define IMAGE_FILE_MACHINE_UNKNOWN   0
-#define IMAGE_FILE_MACHINE_I386      0x014c
-#define IMAGE_FILE_MACHINE_IA64      0x0200
-#define IMAGE_FILE_MACHINE_AMD64     0x8664
-#define IMAGE_FILE_MACHINE_ARM       0x01c0
-#define IMAGE_FILE_MACHINE_THUMB     0x01c2
-#define IMAGE_FILE_MACHINE_ARMV7     0x01c4
-#define IMAGE_FILE_MACHINE_ARM64     0xAA64
+// Machine types of UEFI images
+#define IMAGE_FILE_MACHINE_I386        0x014c
+#define IMAGE_FILE_MACHINE_ARM         0x01c0
+#define IMAGE_FILE_MACHINE_THUMB       0x01c2
+#define IMAGE_FILE_MACHINE_ARMV7       0x01c4
+#define IMAGE_FILE_MACHINE_IA64        0x0200
+#define IMAGE_FILE_MACHINE_EBC         0x0EBC
+#define IMAGE_FILE_MACHINE_RISCV32     0x5032
+#define IMAGE_FILE_MACHINE_RISCV64     0x5064
+#define IMAGE_FILE_MACHINE_LOONGARCH32 0x6232
+#define IMAGE_FILE_MACHINE_LOONGARCH64 0x6264
+#define IMAGE_FILE_MACHINE_AMD64       0x8664
+#define IMAGE_FILE_MACHINE_ARM64       0xAA64
 
 #define EFI_IMAGE_DOS_SIGNATURE     0x5A4D     // MZ
 #define EFI_IMAGE_PE_SIGNATURE      0x00004550 // PE
@@ -84,6 +83,7 @@ typedef struct _EFI_IMAGE_FILE_HEADER {
 #define EFI_IMAGE_FILE_EXECUTABLE_IMAGE     0x0002  // File is executable  (i.e. no unresolved external references)
 #define EFI_IMAGE_FILE_LINE_NUMS_STRIPPED   0x0004  // Line numbers stripped from file
 #define EFI_IMAGE_FILE_LOCAL_SYMS_STRIPPED  0x0008  // Local symbols stripped from file
+#define EFI_IMAGE_FILE_LARGE_ADDRESS_AWARE  0x0020  // Can handle addresses over 2 GB
 #define EFI_IMAGE_FILE_BYTES_REVERSED_LO    0x0080  // Bytes of machine word are reversed
 #define EFI_IMAGE_FILE_32BIT_MACHINE        0x0100  // 32 bit word machine
 #define EFI_IMAGE_FILE_DEBUG_STRIPPED       0x0200  // Debugging info stripped from file in .DBG file
@@ -208,11 +208,6 @@ typedef struct _EFI_IMAGE_PEPLUS_HEADER {
     EFI_IMAGE_OPTIONAL_HEADER64 OptionalHeader;
 } EFI_IMAGE_PEPLUS_HEADER;
 
-typedef union _EFI_IMAGE_PE_HEADERS {
-    EFI_IMAGE_PE_HEADER Header32;
-    EFI_IMAGE_PEPLUS_HEADER Header64;
-} EFI_IMAGE_PE_HEADERS;
-
 // Section Table. This table immediately follows the optional header.
 typedef struct _EFI_IMAGE_SECTION_HEADER {
     UINT8 Name[8];
@@ -229,6 +224,10 @@ typedef struct _EFI_IMAGE_SECTION_HEADER {
     UINT16  NumberOfLinenumbers;
     UINT32  Characteristics;
 } EFI_IMAGE_SECTION_HEADER;
+
+// Section characteristics
+#define EFI_IMAGE_SCN_CNT_CODE             0x00000020
+#define EFI_IMAGE_SCN_CNT_INITIALIZED_DATA 0x00000040
 
 // Header format for TE images, defined in the PI Specification 1.0.
 typedef struct {
@@ -247,6 +246,9 @@ typedef struct {
 #define EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC  0
 #define EFI_IMAGE_TE_DIRECTORY_ENTRY_DEBUG      1
 
+// Type of a firmware file section that holds a TE image
+#define EFI_SECTION_TE 0x12
+
 // Return values
 #define ERR_SUCCESS 0
 #define ERR_OUT_OF_MEMORY 1
@@ -259,220 +261,359 @@ typedef struct {
 
 #pragma pack(pop)
 
-// DOS header
-static EFI_IMAGE_DOS_HEADER DosHeader = { 0 };
+// The largest section alignment to state, one page of memory
+#define MAX_ALIGNMENT 0x1000
 
-// PE header
-static EFI_IMAGE_PE_HEADERS PeHeader = { 0 };
+// A TE image and what is known about it. All offsets in its headers are the ones of the PE image it was made from,
+// and that image is Cut bytes longer
+typedef struct _IMAGE {
+    const UINT8*        Data;
+    size_t              Size;
+    EFI_IMAGE_TE_HEADER Header;
+    UINT32              Cut;
+    UINT32              MemoryStart; // Address of the first section
+    UINT32              MemoryEnd;   // End of the last section
+    UINT32              DataStart;   // Offset of the first section data, or 0 if there is none
+    int                 Is64Bit;
+} IMAGE;
 
-// Convert function
-UINT8 convert(UINT8* te, UINTN teSize, UINT8** peOut, UINTN* peOutSize, char apply_fixup)
+// What the user wants to be done with the image base
+typedef enum _FIXUP {
+    FixupSkip,
+    FixupApply
+} FIXUP;
+
+static UINT32 smaller(UINT32 a, UINT32 b)
 {
-    UINTN  i;
-    UINT8* pe;
-    UINTN  peSize;
-    EFI_IMAGE_TE_HEADER* teHeader;
-    EFI_IMAGE_SECTION_HEADER* sectionHeader;
-    UINT32 SectionsCount = 0;
-    UINT32 ConvSize = 0;
-    unsigned char Is64Bit = 0;
+    return a < b ? a : b;
+}
 
-    // Check arguments for sanity
-    if (!te || teSize <= sizeof(EFI_IMAGE_TE_HEADER) || !peOut || !peOutSize) {
-        printf("convert: called with invalid parameter\n");
-        return ERR_INVALID_PARAMETER;
-    }
-    
-    // Check TE header to be valid and remove it from the input
-    teHeader = (EFI_IMAGE_TE_HEADER*) te;
-    te += sizeof(EFI_IMAGE_TE_HEADER);
-    teSize -= sizeof(EFI_IMAGE_TE_HEADER);
+static UINT32 larger(UINT32 a, UINT32 b)
+{
+    return a > b ? a : b;
+}
 
-    if (teHeader->Signature != EFI_IMAGE_TE_SIGNATURE) {
-        printf("convert: TE signature not found. Not a TE image, maybe?\n");
-        return ERR_INVALID_IMAGE;
-    }
+static UINT64 round_up(UINT64 value, UINT32 alignment)
+{
+    return (value + alignment - 1) / alignment * alignment;
+}
 
-    // Calculate PE image size
-    peSize = teHeader->StrippedSize + teSize;
+static EFI_IMAGE_SECTION_HEADER read_section(const IMAGE* image, UINT32 index)
+{
+    EFI_IMAGE_SECTION_HEADER section;
+    memcpy(&section, image->Data + sizeof(EFI_IMAGE_TE_HEADER) + index * sizeof(section), sizeof(section));
+    return section;
+}
 
-    // Start filling DosHeader and PeHeader based on current TE header
-    DosHeader.e_magic = EFI_IMAGE_DOS_SIGNATURE;
-    switch (teHeader->Machine) {
+// Finds out whether a machine has PE32+ images. Returns 0 for an unknown one
+static int find_width(UINT16 machine, int* is64Bit)
+{
+    switch (machine) {
+        case IMAGE_FILE_MACHINE_I386:
         case IMAGE_FILE_MACHINE_ARM:
         case IMAGE_FILE_MACHINE_THUMB:
         case IMAGE_FILE_MACHINE_ARMV7:
-        case IMAGE_FILE_MACHINE_I386:
-            Is64Bit = 0;
-
-            PeHeader.Header32.Signature = EFI_IMAGE_PE_SIGNATURE;
-            PeHeader.Header32.FileHeader.Machine = teHeader->Machine;
-            PeHeader.Header32.FileHeader.NumberOfSections = teHeader->NumberOfSections;
-            PeHeader.Header32.FileHeader.SizeOfOptionalHeader = sizeof(EFI_IMAGE_OPTIONAL_HEADER32);
-            PeHeader.Header32.FileHeader.Characteristics = 0x210E;
-            PeHeader.Header32.OptionalHeader.Magic = EFI_IMAGE_PE_OPTIONAL_HDR32_MAGIC;
-            PeHeader.Header32.OptionalHeader.AddressOfEntryPoint = teHeader->AddressOfEntryPoint;
-            PeHeader.Header32.OptionalHeader.BaseOfCode = teHeader->BaseOfCode;
-            if (apply_fixup) PeHeader.Header32.OptionalHeader.ImageBase = (UINT32)(teHeader->ImageBase - teHeader->StrippedSize + sizeof(EFI_IMAGE_TE_HEADER));
-            else             PeHeader.Header32.OptionalHeader.ImageBase = (UINT32)(teHeader->ImageBase);
-            PeHeader.Header32.OptionalHeader.SectionAlignment = 0x10;
-            PeHeader.Header32.OptionalHeader.FileAlignment = 0x10;
-            PeHeader.Header32.OptionalHeader.SizeOfImage = (UINT32)peSize;
-            PeHeader.Header32.OptionalHeader.Subsystem = teHeader->Subsystem;
-            PeHeader.Header32.OptionalHeader.NumberOfRvaAndSizes = EFI_IMAGE_NUMBER_OF_DIRECTORY_ENTRIES;
-            PeHeader.Header32.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = teHeader->DataDirectory[0].VirtualAddress;
-            PeHeader.Header32.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = teHeader->DataDirectory[0].Size;
-            PeHeader.Header32.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = teHeader->DataDirectory[1].VirtualAddress;
-            PeHeader.Header32.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_DEBUG].Size = teHeader->DataDirectory[1].Size;
-            break;
-
-        case IMAGE_FILE_MACHINE_AMD64:
+        case IMAGE_FILE_MACHINE_RISCV32:
+        case IMAGE_FILE_MACHINE_LOONGARCH32:
+            *is64Bit = 0;
+            return 1;
         case IMAGE_FILE_MACHINE_IA64:
+        case IMAGE_FILE_MACHINE_EBC:
+        case IMAGE_FILE_MACHINE_RISCV64:
+        case IMAGE_FILE_MACHINE_LOONGARCH64:
+        case IMAGE_FILE_MACHINE_AMD64:
         case IMAGE_FILE_MACHINE_ARM64:
-            Is64Bit = 1;
+            *is64Bit = 1;
+            return 1;
+    }
+    return 0;
+}
 
-            PeHeader.Header64.Signature = EFI_IMAGE_PE_SIGNATURE;
-            PeHeader.Header64.FileHeader.Machine = teHeader->Machine;
-            PeHeader.Header64.FileHeader.NumberOfSections = teHeader->NumberOfSections;
-            PeHeader.Header64.FileHeader.SizeOfOptionalHeader = sizeof(EFI_IMAGE_OPTIONAL_HEADER64);
-            PeHeader.Header64.FileHeader.Characteristics = 0x210E;
-            PeHeader.Header64.OptionalHeader.Magic = EFI_IMAGE_PE_OPTIONAL_HDR64_MAGIC;
-            PeHeader.Header64.OptionalHeader.AddressOfEntryPoint = teHeader->AddressOfEntryPoint;
-            PeHeader.Header64.OptionalHeader.BaseOfCode = teHeader->BaseOfCode;
-            if (apply_fixup) PeHeader.Header64.OptionalHeader.ImageBase = teHeader->ImageBase - teHeader->StrippedSize + sizeof(EFI_IMAGE_TE_HEADER);
-            else             PeHeader.Header64.OptionalHeader.ImageBase = teHeader->ImageBase;
-            PeHeader.Header64.OptionalHeader.SectionAlignment = 0x10;
-            PeHeader.Header64.OptionalHeader.FileAlignment = 0x10;
-            PeHeader.Header64.OptionalHeader.SizeOfImage = (UINT32)peSize;
-            PeHeader.Header64.OptionalHeader.Subsystem = teHeader->Subsystem;
-            PeHeader.Header64.OptionalHeader.NumberOfRvaAndSizes = EFI_IMAGE_NUMBER_OF_DIRECTORY_ENTRIES;
-            PeHeader.Header64.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = teHeader->DataDirectory[0].VirtualAddress;
-            PeHeader.Header64.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = teHeader->DataDirectory[0].Size;
-            PeHeader.Header64.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = teHeader->DataDirectory[1].VirtualAddress;
-            PeHeader.Header64.OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_DEBUG].Size = teHeader->DataDirectory[1].Size;
-            break;
+// Tells a whole firmware file section, which has a header of 4 or 8 bytes, from the TE image in it
+static int is_te_section(const UINT8* data, size_t size)
+{
+    const size_t offset = data[0] == 0xFF && data[1] == 0xFF && data[2] == 0xFF ? 8 : 4;
+    return size > offset + 1 && data[3] == EFI_SECTION_TE && data[offset] == 'V' && data[offset + 1] == 'Z';
+}
 
-        default:
-            printf("ERROR: Invalid or unknown PE Optional Header Magic\n");
+// Checks the header and the section table, so that nothing has to look out for the end of the file after this
+static UINT8 read_image(const UINT8* data, size_t size, IMAGE* image)
+{
+    const EFI_IMAGE_TE_HEADER* header = &image->Header;
+    UINT32 headersEnd;
+    UINT32 i;
+
+    memset(image, 0, sizeof(*image));
+    image->Data = data;
+    image->Size = size;
+    if (size < sizeof(*header)) {
+        fprintf(stderr, "error: the file is too small for a TE image\n");
+        return ERR_INVALID_PARAMETER;
+    }
+    memcpy(&image->Header, data, sizeof(*header));
+
+    if (header->Signature != EFI_IMAGE_TE_SIGNATURE) {
+        if (is_te_section(data, size))
+            fprintf(stderr, "error: this is a whole firmware file section, "
+                            "extract the TE image without its section header\n");
+        else
+            fprintf(stderr, "error: this is not a TE image, it doesn't start with \"VZ\"\n");
+        return ERR_INVALID_IMAGE;
+    }
+    if (!find_width(header->Machine, &image->Is64Bit)) {
+        fprintf(stderr, "error: machine type %04Xh is unknown\n", header->Machine);
+        return ERR_INVALID_IMAGE;
+    }
+
+    // The new headers have to fit in where the old ones were
+    if (header->StrippedSize < sizeof(EFI_IMAGE_DOS_HEADER)
+            + (image->Is64Bit ? sizeof(EFI_IMAGE_PEPLUS_HEADER) : sizeof(EFI_IMAGE_PE_HEADER))) {
+        fprintf(stderr, "error: the stripped size of %Xh leaves no room for PE headers with 16 data directories\n",
+                header->StrippedSize);
+        return ERR_INVALID_IMAGE;
+    }
+    image->Cut = header->StrippedSize - (UINT32)sizeof(*header);
+
+    if (header->NumberOfSections == 0) {
+        fprintf(stderr, "error: the image has no sections\n");
+        return ERR_INVALID_IMAGE;
+    }
+    if (header->NumberOfSections * sizeof(EFI_IMAGE_SECTION_HEADER) > size - sizeof(*header)) {
+        fprintf(stderr, "error: the section table for %u sections ends beyond the end of the file\n",
+                header->NumberOfSections);
+        return ERR_INVALID_IMAGE;
+    }
+
+    headersEnd = header->StrippedSize + header->NumberOfSections * (UINT32)sizeof(EFI_IMAGE_SECTION_HEADER);
+    image->MemoryStart = 0xFFFFFFFF;
+    for (i = 0; i < header->NumberOfSections; i++) {
+        const EFI_IMAGE_SECTION_HEADER section = read_section(image, i);
+        const UINT64 memoryEnd =
+            (UINT64)section.VirtualAddress + larger(section.Misc.VirtualSize, section.SizeOfRawData);
+        // The size of the image, rounded up, is a field of 32 bits
+        if (round_up(memoryEnd, MAX_ALIGNMENT) > 0xFFFFFFFF) {
+            fprintf(stderr, "error: section %u ends too far up, the size of the image has to fit in 32 bits\n", i + 1);
             return ERR_INVALID_IMAGE;
+        }
+        image->MemoryStart = smaller(image->MemoryStart, section.VirtualAddress);
+        image->MemoryEnd = larger(image->MemoryEnd, (UINT32)memoryEnd);
+        if (section.SizeOfRawData == 0)
+            continue;
+        if (section.PointerToRawData < headersEnd) {
+            fprintf(stderr, "error: the data of section %u starts inside the headers\n", i + 1);
+            return ERR_INVALID_IMAGE;
+        }
+        if ((UINT64)section.PointerToRawData + section.SizeOfRawData > (UINT64)size + image->Cut) {
+            fprintf(stderr, "error: the data of section %u ends beyond the end of the file\n", i + 1);
+            return ERR_INVALID_IMAGE;
+        }
+        if (image->DataStart == 0 || section.PointerToRawData < image->DataStart)
+            image->DataStart = section.PointerToRawData;
     }
-    
-    // Not filled are e_lfanew, SizeOfHeaders, SizeOfCode, SizeOfInitData, SizeOfUninitData, BaseOfData
+    return ERR_SUCCESS;
+}
 
-    // Parse sections to determine unfilled elements
-    sectionHeader = (EFI_IMAGE_SECTION_HEADER*)(teHeader + 1);
-    // Fill size of headers based on the first section offset
-    if (Is64Bit) {
-        PeHeader.Header64.OptionalHeader.SizeOfHeaders = sectionHeader->PointerToRawData;
-    } else {
-        PeHeader.Header32.OptionalHeader.SizeOfHeaders = sectionHeader->PointerToRawData;
-    }
+// The fields of a PE header that a TE header doesn't have
+typedef struct _PE_FIELDS {
+    UINT16 Characteristics;
+    UINT32 SizeOfCode;
+    UINT32 SizeOfInitializedData;
+    UINT32 BaseOfData;
+    UINT32 SectionAlignment;
+    UINT32 FileAlignment;
+    UINT32 SizeOfImage;
+    UINT32 SizeOfHeaders;
+} PE_FIELDS;
 
-    SectionsCount = teHeader->NumberOfSections;
-    for (i = 0; i < SectionsCount; i++, sectionHeader++)
-    {
-        // Try code section
-        if (!strncmp((char *)sectionHeader->Name, ".text", sizeof(sectionHeader->Name))) {
-            // Check code section sanity
-            if (sectionHeader->PointerToRawData != teHeader->BaseOfCode) {
-                printf("convert: .text->PointerToRawData (%08Xh) != BaseOfCode (%08Xh). Invalid TE image?\n", sectionHeader->PointerToRawData, teHeader->BaseOfCode);
-                return ERR_INVALID_IMAGE;
-            }
+// The largest power of two that all values, combined by OR, are multiples of
+static UINT32 shared_alignment(UINT32 values)
+{
+    return values & (~values + 1);
+}
 
-            if (Is64Bit) {
-                PeHeader.Header64.OptionalHeader.SizeOfCode = sectionHeader->SizeOfRawData;
-            } else {
-                PeHeader.Header32.OptionalHeader.SizeOfCode = sectionHeader->SizeOfRawData;
-            }
-        }
-        // Try initialized data section
-        else if (!strncmp((char *)sectionHeader->Name, ".data", sizeof(sectionHeader->Name))) {
-            if (Is64Bit == 0) {
-                PeHeader.Header32.OptionalHeader.BaseOfData = sectionHeader->PointerToRawData;
-                PeHeader.Header32.OptionalHeader.SizeOfInitializedData = sectionHeader->SizeOfRawData;
-            } else {
-                PeHeader.Header64.OptionalHeader.SizeOfInitializedData = sectionHeader->SizeOfRawData;
-            }
-        }
-        // Try uninitialized data section
-        else if (!strncmp((char *)sectionHeader->Name, ".rdata", sizeof(sectionHeader->Name))) {
-            if (Is64Bit) {
-                PeHeader.Header64.OptionalHeader.SizeOfUninitializedData = sectionHeader->SizeOfRawData;
-            } else {
-                PeHeader.Header32.OptionalHeader.SizeOfUninitializedData = sectionHeader->SizeOfRawData;
-            }
-        }
-        // Try relocation section
-        else if (!strncmp((char *)sectionHeader->Name, ".reloc", sizeof(sectionHeader->Name))) {
-            //TODO: add more sanity checks in case of incorrect images
-        }
-        // Try relocation section
-        else if (!strncmp((char *)sectionHeader->Name, ".debug", sizeof(sectionHeader->Name))) {
-            //TODO: add more sanity checks in case of incorrect images
-        }
-        else {
-            UINT8 name[sizeof(sectionHeader->Name) + 1];
-            name[sizeof(sectionHeader->Name)] = 0; // Ensure trailing zero
-            memcpy(name, sectionHeader->Name, sizeof(sectionHeader->Name));
-            printf("convert: unknown section \"%s\" found in TE image\n", name);
-        }
+static PE_FIELDS compute_fields(const IMAGE* image)
+{
+    const EFI_IMAGE_TE_HEADER* header = &image->Header;
+    const EFI_IMAGE_DATA_DIRECTORY relocations = header->DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC];
+    PE_FIELDS fields;
+    UINT32 addresses = MAX_ALIGNMENT;
+    UINT32 offsets = 0;
+    UINT32 i;
+
+    memset(&fields, 0, sizeof(fields));
+    for (i = 0; i < header->NumberOfSections; i++) {
+        const EFI_IMAGE_SECTION_HEADER section = read_section(image, i);
+        if (section.Characteristics & EFI_IMAGE_SCN_CNT_CODE)
+            fields.SizeOfCode += section.SizeOfRawData;
+        else if (fields.BaseOfData == 0)
+            fields.BaseOfData = section.VirtualAddress;
+        if (section.Characteristics & EFI_IMAGE_SCN_CNT_INITIALIZED_DATA)
+            fields.SizeOfInitializedData += section.SizeOfRawData;
+        addresses |= section.VirtualAddress;
+        if (section.SizeOfRawData != 0)
+            offsets |= section.PointerToRawData;
     }
 
-    // Calculate e_lfanew
-    if (Is64Bit) {
-        DosHeader.e_lfanew = teHeader->StrippedSize - sizeof(EFI_IMAGE_PEPLUS_HEADER);
-    } else {
-        DosHeader.e_lfanew = teHeader->StrippedSize - sizeof(EFI_IMAGE_PE_HEADER);
-    }
+    // The real alignment is lost, but it divides the address of every section
+    fields.SectionAlignment = shared_alignment(addresses);
+    fields.FileAlignment = shared_alignment(offsets | fields.SectionAlignment);
+    fields.SizeOfImage = (UINT32)round_up(image->MemoryEnd, fields.SectionAlignment);
+    fields.SizeOfHeaders = image->DataStart;
+    if (fields.SizeOfHeaders == 0)
+        fields.SizeOfHeaders = (UINT32)round_up(
+            header->StrippedSize + header->NumberOfSections * sizeof(EFI_IMAGE_SECTION_HEADER), fields.FileAlignment);
 
-    // Allocate buffer for PE image
-    pe = (UINT8*)malloc(peSize);
+    fields.Characteristics = EFI_IMAGE_FILE_EXECUTABLE_IMAGE | EFI_IMAGE_FILE_DLL
+        | (image->Is64Bit ? EFI_IMAGE_FILE_LARGE_ADDRESS_AWARE : EFI_IMAGE_FILE_32BIT_MACHINE);
+    // An image that needs no relocations still has the address of their directory
+    if (relocations.VirtualAddress == 0 && relocations.Size == 0)
+        fields.Characteristics |= EFI_IMAGE_FILE_RELOCS_STRIPPED;
+    return fields;
+}
+
+// Both kinds of PE headers have these fields under the same names
+#define FILL_PE_HEADER(pe, image, fields)                                                                         \
+    do {                                                                                                          \
+        (pe).Signature = EFI_IMAGE_PE_SIGNATURE;                                                                  \
+        (pe).FileHeader.Machine = (image)->Header.Machine;                                                        \
+        (pe).FileHeader.NumberOfSections = (image)->Header.NumberOfSections;                                      \
+        (pe).FileHeader.SizeOfOptionalHeader = sizeof((pe).OptionalHeader);                                       \
+        (pe).FileHeader.Characteristics = (fields).Characteristics;                                               \
+        (pe).OptionalHeader.SizeOfCode = (fields).SizeOfCode;                                                     \
+        (pe).OptionalHeader.SizeOfInitializedData = (fields).SizeOfInitializedData;                               \
+        (pe).OptionalHeader.AddressOfEntryPoint = (image)->Header.AddressOfEntryPoint;                            \
+        (pe).OptionalHeader.BaseOfCode = (image)->Header.BaseOfCode;                                              \
+        (pe).OptionalHeader.SectionAlignment = (fields).SectionAlignment;                                         \
+        (pe).OptionalHeader.FileAlignment = (fields).FileAlignment;                                               \
+        (pe).OptionalHeader.SizeOfImage = (fields).SizeOfImage;                                                   \
+        (pe).OptionalHeader.SizeOfHeaders = (fields).SizeOfHeaders;                                               \
+        (pe).OptionalHeader.Subsystem = (image)->Header.Subsystem;                                                \
+        (pe).OptionalHeader.NumberOfRvaAndSizes = EFI_IMAGE_NUMBER_OF_DIRECTORY_ENTRIES;                          \
+        (pe).OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC] =                                  \
+            (image)->Header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC];                                \
+        (pe).OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_DEBUG] =                                      \
+            (image)->Header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_DEBUG];                                    \
+    } while (0)
+
+// Writes the headers so that they end where the section table starts
+static void write_headers(const IMAGE* image, UINT64 base, UINT8* pe)
+{
+    const PE_FIELDS fields = compute_fields(image);
+    EFI_IMAGE_DOS_HEADER dosHeader;
+
+    memset(&dosHeader, 0, sizeof(dosHeader));
+    dosHeader.e_magic = EFI_IMAGE_DOS_SIGNATURE;
+    if (image->Is64Bit) {
+        EFI_IMAGE_PEPLUS_HEADER header;
+        memset(&header, 0, sizeof(header));
+        FILL_PE_HEADER(header, image, fields);
+        header.OptionalHeader.Magic = EFI_IMAGE_PE_OPTIONAL_HDR64_MAGIC;
+        header.OptionalHeader.ImageBase = base;
+        dosHeader.e_lfanew = image->Header.StrippedSize - (UINT32)sizeof(header);
+        memcpy(pe + dosHeader.e_lfanew, &header, sizeof(header));
+    }
+    else {
+        EFI_IMAGE_PE_HEADER header;
+        memset(&header, 0, sizeof(header));
+        FILL_PE_HEADER(header, image, fields);
+        header.OptionalHeader.Magic = EFI_IMAGE_PE_OPTIONAL_HDR32_MAGIC;
+        header.OptionalHeader.BaseOfData = fields.BaseOfData;
+        header.OptionalHeader.ImageBase = (UINT32)base;
+        dosHeader.e_lfanew = image->Header.StrippedSize - (UINT32)sizeof(header);
+        memcpy(pe + dosHeader.e_lfanew, &header, sizeof(header));
+    }
+    memcpy(pe, &dosHeader, sizeof(dosHeader));
+}
+
+// Convert function
+static UINT8 convert(const UINT8* te, size_t teSize, FIXUP fixup, UINT8** peOut, size_t* peOutSize)
+{
+    IMAGE image;
+    UINT64 base;
+    UINT8* pe;
+    const UINT8 status = read_image(te, teSize, &image);
+    if (status != ERR_SUCCESS)
+        return status;
+
+    base = image.Header.ImageBase;
+    if (fixup == FixupApply)
+        base -= image.Cut;
+
+    pe = (UINT8*)calloc(1, teSize + image.Cut);
     if (!pe) {
-        printf("convert: failed to allocate enough memory for PE image\n");
+        fprintf(stderr, "error: can't allocate memory for the PE image\n");
         return ERR_OUT_OF_MEMORY;
     }
-    // Zero allocated memory
-    memset(pe, 0, peSize);
+    write_headers(&image, base, pe);
+    memcpy(pe + image.Header.StrippedSize, te + sizeof(EFI_IMAGE_TE_HEADER), teSize - sizeof(EFI_IMAGE_TE_HEADER));
 
-    // Copy filled data into newly allocated buffer
-    memcpy(pe, &DosHeader, sizeof(EFI_IMAGE_DOS_HEADER));
+    *peOut = pe;
+    *peOutSize = teSize + image.Cut;
+    return ERR_SUCCESS;
+}
 
-    if (Is64Bit) {
-        memcpy(pe + DosHeader.e_lfanew, &PeHeader, sizeof(EFI_IMAGE_PEPLUS_HEADER));
-    } else {
-        memcpy(pe + DosHeader.e_lfanew, &PeHeader, sizeof(EFI_IMAGE_PE_HEADER));
+static UINT8 read_file(const char* path, UINT8** data, size_t* size)
+{
+    long length = -1;
+    FILE* file = fopen(path, "rb");
+    if (!file) {
+        fprintf(stderr, "error: can't open the input file\n");
+        return ERR_FILE_OPEN;
+    }
+    if (fseek(file, 0, SEEK_END) == 0)
+        length = ftell(file);
+    if (length < 0 || fseek(file, 0, SEEK_SET) != 0) {
+        fprintf(stderr, "error: can't read the input file\n");
+        fclose(file);
+        return ERR_FILE_READ;
     }
 
-    memcpy(pe + teHeader->StrippedSize, te, teSize);
+    *size = (size_t)length;
+    *data = (UINT8*)malloc(*size + 1); // An empty file needs a buffer, too
+    if (!*data) {
+        fprintf(stderr, "error: can't allocate memory for the input file\n");
+        fclose(file);
+        return ERR_OUT_OF_MEMORY;
+    }
+    if (fread(*data, 1, *size, file) != *size) {
+        fprintf(stderr, "error: can't read the input file\n");
+        fclose(file);
+        free(*data);
+        return ERR_FILE_READ;
+    }
+    fclose(file);
+    return ERR_SUCCESS;
+}
 
-    // Fill output parameters
-    *peOut = pe;
-    *peOutSize = peSize;
-
+static UINT8 write_file(const char* path, const UINT8* data, size_t size)
+{
+    int written;
+    FILE* file = fopen(path, "wb");
+    if (!file) {
+        fprintf(stderr, "error: can't create the output file\n");
+        return ERR_FILE_CREATE;
+    }
+    written = fwrite(data, 1, size, file) == size;
+    if (fclose(file) != 0 || !written) {
+        fprintf(stderr, "error: can't write the output file\n");
+        return ERR_FILE_WRITE;
+    }
     return ERR_SUCCESS;
 }
 
 // Main
 int main(int argc, char* argv[])
 {
-    FILE*  file;
-    UINT8* buffer;
-    UINT8* image;
-    UINTN  filesize;
-    UINTN  imagesize;
-    UINTN  read;
+    UINT8* te = NULL;
+    UINT8* pe = NULL;
+    size_t teSize = 0;
+    size_t peSize = 0;
+    FIXUP  fixup = FixupSkip;
     UINT8  status;
-    char   opt_fixup = 0;
-    const char* infile = NULL;
-    const char* outfile = NULL;
 
-    // Check options
-    if (argc >= 2 && (memcmp(argv[1], "-f", 3) == 0 || memcmp(argv[1], "-fixup", 7) == 0)) {
-        opt_fixup = 1;
-    }
-    
-    // Check arguments count
-    if ((opt_fixup && argc !=4) || (!opt_fixup && argc !=3)) {
+    if (argc == 4 && (strcmp(argv[1], "-f") == 0 || strcmp(argv[1], "--fixup") == 0 || strcmp(argv[1], "-fixup") == 0))
+        fixup = FixupApply;
+    if (argc != (fixup == FixupApply ? 4 : 3)) {
         // Print usage and exit
         printf("TE2PE v0.1.4 - converts Terse Executable image file into PE32 image file\n\n"
                "Usage: TE2PE [-f] te_file.bin pe_file.bin\n"
@@ -484,65 +625,13 @@ int main(int argc, char* argv[])
         return ERR_INVALID_PARAMETER;
     }
 
-    // Set infile and outfile
-    if (opt_fixup) {
-        infile = argv[2];
-        outfile = argv[3];
-    }
-    else {
-        infile = argv[1];
-        outfile = argv[2];
-    }
-    
-    // Read input file
-    file = fopen(infile, "rb");
-    if (!file) {
-        printf("Can't open input file\n");
-        return ERR_FILE_OPEN;
-    }
-
-    // Get file size
-    fseek(file, 0, SEEK_END);
-    filesize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    // Allocate buffer
-    buffer = (UINT8*)malloc(filesize);
-    if (!buffer) {
-        printf("Can't allocate memory for input file\n");
-        return ERR_OUT_OF_MEMORY;
-    }
-
-    // Read the whole file into buffer
-    read = fread((VOID*)buffer, 1, filesize, file);
-    if (read != filesize) {
-        printf("Can't read input file\n");
-        return ERR_FILE_READ;
-    }
-    
-    // Close input file
-    fclose(file);
-
-    // Call conversion routine
-    status = convert(buffer, filesize, &image, &imagesize, opt_fixup);
-    if (status)
+    status = read_file(argv[argc - 2], &te, &teSize);
+    if (status != ERR_SUCCESS)
         return status;
-    
-    // Create output file
-    file = fopen(outfile, "wb");
-    if (!file) {
-        printf("Can't create output file\n");
-        return ERR_FILE_CREATE;
-    }
-    
-    // Write converted image
-    if (fwrite(image, 1, imagesize, file) != imagesize) {
-        printf("Can't write to output file\n");
-        return ERR_FILE_WRITE;
-    }
-
-    // Close output file 
-    fclose(file);
-
-    return ERR_SUCCESS;
+    status = convert(te, teSize, fixup, &pe, &peSize);
+    if (status == ERR_SUCCESS)
+        status = write_file(argv[argc - 1], pe, peSize);
+    free(te);
+    free(pe);
+    return status;
 }
