@@ -315,6 +315,35 @@ typedef struct _ADDRESS_COUNTS {
     UINT32 OutsideForTe;
 } ADDRESS_COUNTS;
 
+// Images hold little-endian integers. These turn one that was copied from an image into one of this machine, and back
+static UINT16 le16(UINT16 value)
+{
+    UINT8 bytes[sizeof(value)];
+    memcpy(bytes, &value, sizeof(value));
+    return (UINT16)(bytes[0] | bytes[1] << 8);
+}
+
+static UINT32 le32(UINT32 value)
+{
+    UINT8 bytes[sizeof(value)];
+    memcpy(bytes, &value, sizeof(value));
+    return bytes[0] | (UINT32)bytes[1] << 8 | (UINT32)bytes[2] << 16 | (UINT32)bytes[3] << 24;
+}
+
+static UINT64 le64(UINT64 value)
+{
+    UINT32 halves[2];
+    memcpy(halves, &value, sizeof(value));
+    return le32(halves[0]) | (UINT64)le32(halves[1]) << 32;
+}
+
+static EFI_IMAGE_DATA_DIRECTORY le_directory(EFI_IMAGE_DATA_DIRECTORY directory)
+{
+    directory.VirtualAddress = le32(directory.VirtualAddress);
+    directory.Size = le32(directory.Size);
+    return directory;
+}
+
 static UINT32 smaller(UINT32 a, UINT32 b)
 {
     return a < b ? a : b;
@@ -330,10 +359,33 @@ static UINT64 round_up(UINT64 value, UINT32 alignment)
     return (value + alignment - 1) / alignment * alignment;
 }
 
+static EFI_IMAGE_TE_HEADER read_header(const UINT8* data)
+{
+    EFI_IMAGE_TE_HEADER header;
+    memcpy(&header, data, sizeof(header));
+    header.Signature = le16(header.Signature);
+    header.Machine = le16(header.Machine);
+    header.StrippedSize = le16(header.StrippedSize);
+    header.AddressOfEntryPoint = le32(header.AddressOfEntryPoint);
+    header.BaseOfCode = le32(header.BaseOfCode);
+    header.ImageBase = le64(header.ImageBase);
+    header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC] =
+        le_directory(header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC]);
+    header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_DEBUG] =
+        le_directory(header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_DEBUG]);
+    return header;
+}
+
+// Only the fields that are needed here get the byte order of this machine
 static EFI_IMAGE_SECTION_HEADER read_section(const IMAGE* image, UINT32 index)
 {
     EFI_IMAGE_SECTION_HEADER section;
     memcpy(&section, image->Data + sizeof(EFI_IMAGE_TE_HEADER) + index * sizeof(section), sizeof(section));
+    section.Misc.VirtualSize = le32(section.Misc.VirtualSize);
+    section.VirtualAddress = le32(section.VirtualAddress);
+    section.SizeOfRawData = le32(section.SizeOfRawData);
+    section.PointerToRawData = le32(section.PointerToRawData);
+    section.Characteristics = le32(section.Characteristics);
     return section;
 }
 
@@ -383,7 +435,7 @@ static UINT8 read_image(const UINT8* data, size_t size, IMAGE* image)
         fprintf(stderr, "error: the file is too small for a TE image\n");
         return ERR_INVALID_PARAMETER;
     }
-    memcpy(&image->Header, data, sizeof(*header));
+    image->Header = read_header(data);
 
     if (header->Signature != EFI_IMAGE_TE_SIGNATURE) {
         if (is_te_section(data, size))
@@ -505,27 +557,27 @@ static PE_FIELDS compute_fields(const IMAGE* image)
 }
 
 // Both kinds of PE headers have these fields under the same names
-#define FILL_PE_HEADER(pe, image, fields)                                                                         \
-    do {                                                                                                          \
-        (pe).Signature = EFI_IMAGE_PE_SIGNATURE;                                                                  \
-        (pe).FileHeader.Machine = (image)->Header.Machine;                                                        \
-        (pe).FileHeader.NumberOfSections = (image)->Header.NumberOfSections;                                      \
-        (pe).FileHeader.SizeOfOptionalHeader = sizeof((pe).OptionalHeader);                                       \
-        (pe).FileHeader.Characteristics = (fields).Characteristics;                                               \
-        (pe).OptionalHeader.SizeOfCode = (fields).SizeOfCode;                                                     \
-        (pe).OptionalHeader.SizeOfInitializedData = (fields).SizeOfInitializedData;                               \
-        (pe).OptionalHeader.AddressOfEntryPoint = (image)->Header.AddressOfEntryPoint;                            \
-        (pe).OptionalHeader.BaseOfCode = (image)->Header.BaseOfCode;                                              \
-        (pe).OptionalHeader.SectionAlignment = (fields).SectionAlignment;                                         \
-        (pe).OptionalHeader.FileAlignment = (fields).FileAlignment;                                               \
-        (pe).OptionalHeader.SizeOfImage = (fields).SizeOfImage;                                                   \
-        (pe).OptionalHeader.SizeOfHeaders = (fields).SizeOfHeaders;                                               \
-        (pe).OptionalHeader.Subsystem = (image)->Header.Subsystem;                                                \
-        (pe).OptionalHeader.NumberOfRvaAndSizes = EFI_IMAGE_NUMBER_OF_DIRECTORY_ENTRIES;                          \
-        (pe).OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC] =                                  \
-            (image)->Header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC];                                \
-        (pe).OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_DEBUG] =                                      \
-            (image)->Header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_DEBUG];                                    \
+#define FILL_PE_HEADER(pe, image, fields)                                                                             \
+    do {                                                                                                              \
+        (pe).Signature = le32(EFI_IMAGE_PE_SIGNATURE);                                                                \
+        (pe).FileHeader.Machine = le16((image)->Header.Machine);                                                      \
+        (pe).FileHeader.NumberOfSections = le16((image)->Header.NumberOfSections);                                    \
+        (pe).FileHeader.SizeOfOptionalHeader = le16(sizeof((pe).OptionalHeader));                                     \
+        (pe).FileHeader.Characteristics = le16((fields).Characteristics);                                             \
+        (pe).OptionalHeader.SizeOfCode = le32((fields).SizeOfCode);                                                   \
+        (pe).OptionalHeader.SizeOfInitializedData = le32((fields).SizeOfInitializedData);                             \
+        (pe).OptionalHeader.AddressOfEntryPoint = le32((image)->Header.AddressOfEntryPoint);                          \
+        (pe).OptionalHeader.BaseOfCode = le32((image)->Header.BaseOfCode);                                            \
+        (pe).OptionalHeader.SectionAlignment = le32((fields).SectionAlignment);                                       \
+        (pe).OptionalHeader.FileAlignment = le32((fields).FileAlignment);                                             \
+        (pe).OptionalHeader.SizeOfImage = le32((fields).SizeOfImage);                                                 \
+        (pe).OptionalHeader.SizeOfHeaders = le32((fields).SizeOfHeaders);                                             \
+        (pe).OptionalHeader.Subsystem = le16((image)->Header.Subsystem);                                              \
+        (pe).OptionalHeader.NumberOfRvaAndSizes = le32(EFI_IMAGE_NUMBER_OF_DIRECTORY_ENTRIES);                        \
+        (pe).OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_BASERELOC] =                                      \
+            le_directory((image)->Header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC]);                      \
+        (pe).OptionalHeader.DataDirectory[EFI_IMAGE_DIRECTORY_ENTRY_DEBUG] =                                          \
+            le_directory((image)->Header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_DEBUG]);                          \
     } while (0)
 
 // Writes the headers so that they end where the section table starts
@@ -533,28 +585,30 @@ static void write_headers(const IMAGE* image, UINT64 base, UINT8* pe)
 {
     const PE_FIELDS fields = compute_fields(image);
     EFI_IMAGE_DOS_HEADER dosHeader;
+    UINT32 offset;
 
-    memset(&dosHeader, 0, sizeof(dosHeader));
-    dosHeader.e_magic = EFI_IMAGE_DOS_SIGNATURE;
     if (image->Is64Bit) {
         EFI_IMAGE_PEPLUS_HEADER header;
         memset(&header, 0, sizeof(header));
         FILL_PE_HEADER(header, image, fields);
-        header.OptionalHeader.Magic = EFI_IMAGE_PE_OPTIONAL_HDR64_MAGIC;
-        header.OptionalHeader.ImageBase = base;
-        dosHeader.e_lfanew = image->Header.StrippedSize - (UINT32)sizeof(header);
-        memcpy(pe + dosHeader.e_lfanew, &header, sizeof(header));
+        header.OptionalHeader.Magic = le16(EFI_IMAGE_PE_OPTIONAL_HDR64_MAGIC);
+        header.OptionalHeader.ImageBase = le64(base);
+        offset = image->Header.StrippedSize - (UINT32)sizeof(header);
+        memcpy(pe + offset, &header, sizeof(header));
     }
     else {
         EFI_IMAGE_PE_HEADER header;
         memset(&header, 0, sizeof(header));
         FILL_PE_HEADER(header, image, fields);
-        header.OptionalHeader.Magic = EFI_IMAGE_PE_OPTIONAL_HDR32_MAGIC;
-        header.OptionalHeader.BaseOfData = fields.BaseOfData;
-        header.OptionalHeader.ImageBase = (UINT32)base;
-        dosHeader.e_lfanew = image->Header.StrippedSize - (UINT32)sizeof(header);
-        memcpy(pe + dosHeader.e_lfanew, &header, sizeof(header));
+        header.OptionalHeader.Magic = le16(EFI_IMAGE_PE_OPTIONAL_HDR32_MAGIC);
+        header.OptionalHeader.BaseOfData = le32(fields.BaseOfData);
+        header.OptionalHeader.ImageBase = le32((UINT32)base);
+        offset = image->Header.StrippedSize - (UINT32)sizeof(header);
+        memcpy(pe + offset, &header, sizeof(header));
     }
+    memset(&dosHeader, 0, sizeof(dosHeader));
+    dosHeader.e_magic = le16(EFI_IMAGE_DOS_SIGNATURE);
+    dosHeader.e_lfanew = le32(offset);
     memcpy(pe, &dosHeader, sizeof(dosHeader));
 }
 
@@ -593,11 +647,12 @@ static int count_address(const IMAGE* image, UINT64 place, int is64Bit, ADDRESS_
         return 0;
     if (is64Bit) {
         memcpy(&address, image->Data + offset, sizeof(address));
+        address = le64(address);
     }
     else {
         UINT32 address32;
         memcpy(&address32, image->Data + offset, sizeof(address32));
-        address = address32;
+        address = le32(address32);
     }
     counts->All++;
     counts->OutsideForPe += (UINT32)leads_outside(image, address, is64Bit, base);
@@ -639,12 +694,15 @@ static int count_addresses(const IMAGE* image, ADDRESS_COUNTS* counts)
         if (left < sizeof(block))
             return 0;
         memcpy(&block, data + position, sizeof(block));
+        block.VirtualAddress = le32(block.VirtualAddress);
+        block.SizeOfBlock = le32(block.SizeOfBlock);
         if (block.SizeOfBlock < sizeof(block) || block.SizeOfBlock > left || block.SizeOfBlock % sizeof(UINT16) != 0)
             return 0;
         for (i = sizeof(block); i < block.SizeOfBlock; i += sizeof(UINT16)) {
             UINT16 entry;
             UINT32 type;
             memcpy(&entry, data + position + i, sizeof(entry));
+            entry = le16(entry);
             type = entry >> 12;
             if (type == EFI_IMAGE_REL_BASED_HIGHADJ)
                 i += sizeof(UINT16); // The next entry is a part of this one
