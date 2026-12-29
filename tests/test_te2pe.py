@@ -319,6 +319,131 @@ class HeaderTests(Te2PeTest):
         self.assertEqual(self.convert(make_plain(relocations=(0x240, 0))).flags, 0x2102)
 
 
+class BaseTests(Te2PeTest):
+    START = 0xFFE40000
+
+    def test_header_that_states_the_pe_base(self):
+        image = make_linked(self.START, [0x240, 0x250, 0x2FF], base=self.START)
+        self.assertEqual(self.convert(image).base, self.START)
+        self.assertIn('states the base of the PE image', self.stdout)
+        self.assertEqual(self.stderr, '')
+
+    def test_header_that_states_the_place_of_the_te_image(self):
+        image = make_linked(self.START, [0x240, 0x250, 0x2FF], base=self.START + CUT)
+        self.assertEqual(self.convert(image).base, self.START)
+        self.assertIn('states the address of the TE image', self.stdout)
+        self.assertEqual(self.stderr, '')
+
+    def test_images_for_64_bit_processors(self):
+        for start in (0xFFE40000, 0x7F_FFE40000):
+            for machine in (AMD64, AARCH64):
+                for stated in (start, start + CUT):
+                    image = make_linked(start, [0x240, 0x2FF], machine=machine, base=stated)
+                    self.assertEqual(self.convert(image).base, start)
+                    self.assertEqual(self.stderr, '')
+
+    def test_sections_that_move_when_loaded(self):
+        for stated in (self.START, self.START + CUT):
+            image = make_linked(self.START, [0x240, 0x2FF], base=stated, offset=0x20)
+            self.assertEqual(self.convert(image).base, self.START)
+            self.assertEqual(self.stderr, '')
+
+    def test_addresses_that_fit_both_ways_decide_nothing(self):
+        sections = [Section(b'.text', 0x240, bytes(0x800), CODE)]
+        middle = self.START + 0x800
+        data = bytearray(sections[0].data)
+        struct.pack_into('<I', data, 0, middle)
+        block = make_block(0, [(HIGHLOW, 0x240)])
+        image = make_te([Section(b'.text', 0x240, data, CODE), Section(b'.reloc', 0xA40, block, RELOC)],
+                        base=self.START, relocations=(0xA40, len(block)))
+        self.assertEqual(self.convert(image).base, self.START)
+        self.assertIn('warning', self.stderr)
+        self.assertIn('--fixup', self.stderr)
+        self.assertEqual(self.convert(image, '-f').base, self.START - CUT)
+        self.assertEqual(self.stderr, '')
+
+    def test_pointers_to_the_end_of_the_image(self):
+        # The end of an array can be the end of the last section, so such an address says nothing against a base
+        data = b''.join(struct.pack('<I', self.START + target) for target in (0x700, 0x800, 0xA80)) + bytes(0x7B4)
+        block = make_block(0, [(HIGHLOW, 0x2C0 + 4 * i) for i in range(3)])
+        image = make_te([Section(b'.text', 0x240, b'\x90' * 0x40, CODE),
+                         Section(b'.reloc', 0x280, block + bytes(0x40 - len(block)), RELOC),
+                         Section(b'.data', 0x2C0, data, DATA)],
+                        base=self.START + CUT, relocations=(0x280, len(block)))
+        self.assertEqual(self.convert(image).base, self.START + CUT)
+        self.assertIn('with and without a fixup', self.stderr)
+
+    def test_addresses_that_fit_neither_way(self):
+        for base in (0, 0x10000000):
+            image = make_linked(self.START, [0x240, 0x250, 0x2FF], base=base)
+            self.assertEqual(self.convert(image).base, base)
+            self.assertIn('no address in the image leads into it', self.stderr)
+            self.assertNotIn('--fixup', self.stderr)
+
+    def test_image_linked_for_address_0(self):
+        self.assertEqual(self.convert(make_linked(0, [0x240, 0x250, 0x2FF], base=0)).base, 0)
+        self.assertEqual(self.stderr, '')
+
+    def test_relocations_that_are_not_whole_addresses(self):
+        for kind in (5, 7):
+            block = make_block(0, [(kind, 0x240)])
+            image = make_te([Section(b'.text', 0x240, b'\x90' * 0x40, CODE), Section(b'.reloc', 0x280, block, RELOC)],
+                            machine=ARMNT, base=self.START, relocations=(0x280, len(block)))
+            self.assertEqual(self.convert(image).base, self.START)
+            self.assertIn('no addresses that can be checked', self.stderr)
+
+    def test_image_without_relocations_keeps_its_base(self):
+        self.assertEqual(self.convert(make_plain(base=self.START)).base, self.START)
+        self.assertIn('warning', self.stderr)
+
+    def test_image_that_is_not_linked_for_an_address(self):
+        self.assertEqual(self.convert(make_plain(base=0)).base, 0)
+        self.assertEqual(self.stderr, '')
+
+    def test_damaged_relocations_decide_nothing(self):
+        targets = [0x240, 0x250, 0x2FF]
+        sound = make_linked(self.START, targets, base=self.START + CUT)
+        block = 0x2C0 - CUT
+        for offset, value in ((block + 4, 0xFFFFFFFF), (block + 4, 4), (block + 4, 9), (block, 0x7FFFF000)):
+            image = bytearray(sound)
+            struct.pack_into('<I', image, offset, value)
+            self.assertEqual(self.convert(image).base, self.START + CUT)
+            self.assertIn('damaged', self.stderr)
+        for directory in ((0x2C0, 0xFFFFFFFF), (0xFFFFFFF0, 0x20), (0x10, 0x20), (0, 0x20)):
+            image = make_linked(self.START, targets, base=self.START + CUT, relocations=directory)
+            self.assertEqual(self.convert(image).base, self.START + CUT)
+            self.assertIn('damaged', self.stderr)
+
+        for option in ('-f', '-n'):
+            self.convert(image, option)
+            self.assertIn('damaged', self.stderr)
+
+    def test_zeros_behind_the_relocations(self):
+        for size in (0x12, 0x14, 0x16, 0x18, 0x40):
+            image = make_linked(self.START, [0x240, 0x250, 0x2FF], base=self.START + CUT, relocations=(0x2C0, size))
+            self.assertEqual(self.convert(image).base, self.START)
+            self.assertEqual(self.stderr, '')
+
+    def test_options_choose_the_base(self):
+        place = make_linked(self.START, [0x240, 0x2FF], base=self.START + CUT)
+        base = make_linked(self.START, [0x240, 0x2FF], base=self.START)
+        for option in ('-f', '--fixup', '-fixup'):
+            self.assertEqual(self.convert(place, option).base, self.START)
+            self.assertEqual(self.stderr, '')
+            self.assertEqual(self.convert(base, option).base, self.START - CUT)
+            self.assertIn('warning', self.stderr)
+        for option in ('-n', '--no-fixup'):
+            self.assertEqual(self.convert(base, option).base, self.START)
+            self.assertEqual(self.stderr, '')
+            self.assertEqual(self.convert(place, option).base, self.START + CUT)
+            self.assertIn('warning', self.stderr)
+
+    def test_usage(self):
+        for arguments in ([], ['-f'], ['a'], ['-x', 'a', 'b'], ['-f', 'a'], ['a', 'b', 'c'], ['-f', '-n', 'a', 'b']):
+            self.assertEqual(self.run_tool(*arguments), 2)
+            self.assertIn('--no-fixup', self.stdout)
+
+
 if __name__ == '__main__':
     PROGRAM = os.path.abspath(sys.argv.pop(1))
     unittest.main()

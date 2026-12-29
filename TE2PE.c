@@ -10,6 +10,7 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS “AS IS” AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -246,6 +247,18 @@ typedef struct {
 #define EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC  0
 #define EFI_IMAGE_TE_DIRECTORY_ENTRY_DEBUG      1
 
+// Types of base relocations. The others are for parts of an address, or for instructions that hold one
+#define EFI_IMAGE_REL_BASED_ABSOLUTE 0
+#define EFI_IMAGE_REL_BASED_HIGHLOW  3
+#define EFI_IMAGE_REL_BASED_HIGHADJ  4
+#define EFI_IMAGE_REL_BASED_DIR64    10
+
+// Block of base relocations for one page of memory, with an array of UINT16 entries behind it
+typedef struct _EFI_IMAGE_BASE_RELOCATION {
+    UINT32 VirtualAddress;
+    UINT32 SizeOfBlock;
+} EFI_IMAGE_BASE_RELOCATION;
+
 // Type of a firmware file section that holds a TE image
 #define EFI_SECTION_TE 0x12
 
@@ -279,9 +292,28 @@ typedef struct _IMAGE {
 
 // What the user wants to be done with the image base
 typedef enum _FIXUP {
+    FixupAuto,
     FixupSkip,
     FixupApply
 } FIXUP;
+
+// What the image base in a TE header turned out to be
+typedef enum _BASE_KIND {
+    BaseOfPe,       // The one of the PE image
+    BaseOfTe,       // The address of the first byte of the TE image, Cut bytes further up
+    BaseZero,       // The image isn't linked for an address yet
+    BaseUndecided,  // The addresses in the image fit both ways
+    BaseElsewhere,  // The addresses in the image fit neither way
+    BaseUnchecked,  // There are no addresses to tell by
+    BaseUnreadable  // The relocations are damaged
+} BASE_KIND;
+
+// How many addresses there are in an image, and how many of them lead out of it for each kind of base
+typedef struct _ADDRESS_COUNTS {
+    UINT32 All;
+    UINT32 OutsideForPe;
+    UINT32 OutsideForTe;
+} ADDRESS_COUNTS;
 
 static UINT32 smaller(UINT32 a, UINT32 b)
 {
@@ -336,7 +368,8 @@ static int is_te_section(const UINT8* data, size_t size)
     return size > offset + 1 && data[3] == EFI_SECTION_TE && data[offset] == 'V' && data[offset + 1] == 'Z';
 }
 
-// Checks the header and the section table, so that nothing has to look out for the end of the file after this
+// Checks the header and the section table, so that nothing has to look out for the end of the file after this. The
+// relocations are checked when they are read
 static UINT8 read_image(const UINT8* data, size_t size, IMAGE* image)
 {
     const EFI_IMAGE_TE_HEADER* header = &image->Header;
@@ -525,18 +558,184 @@ static void write_headers(const IMAGE* image, UINT64 base, UINT8* pe)
     memcpy(pe, &dosHeader, sizeof(dosHeader));
 }
 
+// Finds where the bytes at an address relative to the PE image base lie in the TE image. Returns 0 if they don't
+static int find_offset(const IMAGE* image, UINT64 address, UINT32 size, size_t* offset)
+{
+    UINT32 i;
+    for (i = 0; i < image->Header.NumberOfSections; i++) {
+        const EFI_IMAGE_SECTION_HEADER section = read_section(image, i);
+        if (address >= section.VirtualAddress
+            && address + size <= (UINT64)section.VirtualAddress + section.SizeOfRawData) {
+            *offset = section.PointerToRawData - image->Cut + (size_t)(address - section.VirtualAddress);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether an address leads out of the image when the PE image has that base. The end of an array can be the end of the
+// image, so an address may lead there
+static int leads_outside(const IMAGE* image, UINT64 address, int is64Bit, UINT64 base)
+{
+    UINT64 target = address - base;
+    if (!is64Bit)
+        target = (UINT32)target;
+    return target < image->MemoryStart || target > image->MemoryEnd;
+}
+
+// Returns 0 if the image has no such address
+static int count_address(const IMAGE* image, UINT64 place, int is64Bit, ADDRESS_COUNTS* counts)
+{
+    const UINT64 base = image->Header.ImageBase;
+    UINT64 address = 0;
+    size_t offset;
+    if (!find_offset(image, place, is64Bit ? 8 : 4, &offset))
+        return 0;
+    if (is64Bit) {
+        memcpy(&address, image->Data + offset, sizeof(address));
+    }
+    else {
+        UINT32 address32;
+        memcpy(&address32, image->Data + offset, sizeof(address32));
+        address = address32;
+    }
+    counts->All++;
+    counts->OutsideForPe += (UINT32)leads_outside(image, address, is64Bit, base);
+    counts->OutsideForTe += (UINT32)leads_outside(image, address, is64Bit, base - image->Cut);
+    return 1;
+}
+
+static int is_zero(const UINT8* data, UINT32 size)
+{
+    UINT32 i;
+    for (i = 0; i < size; i++) {
+        if (data[i] != 0)
+            return 0;
+    }
+    return 1;
+}
+
+// Goes through all whole addresses that the relocations name. Returns 0 if the relocations are damaged
+static int count_addresses(const IMAGE* image, ADDRESS_COUNTS* counts)
+{
+    const EFI_IMAGE_DATA_DIRECTORY directory = image->Header.DataDirectory[EFI_IMAGE_TE_DIRECTORY_ENTRY_BASERELOC];
+    const UINT8* data;
+    size_t offset;
+    UINT32 position = 0;
+
+    memset(counts, 0, sizeof(*counts));
+    if (directory.Size == 0)
+        return 1;
+    if (!find_offset(image, directory.VirtualAddress, directory.Size, &offset))
+        return 0;
+    data = image->Data + offset;
+    while (position < directory.Size) {
+        const UINT32 left = directory.Size - position;
+        EFI_IMAGE_BASE_RELOCATION block;
+        UINT32 i;
+        // Some linkers fill the rest with zeros, which can be less than a block
+        if (is_zero(data + position, smaller(left, sizeof(block))))
+            break;
+        if (left < sizeof(block))
+            return 0;
+        memcpy(&block, data + position, sizeof(block));
+        if (block.SizeOfBlock < sizeof(block) || block.SizeOfBlock > left || block.SizeOfBlock % sizeof(UINT16) != 0)
+            return 0;
+        for (i = sizeof(block); i < block.SizeOfBlock; i += sizeof(UINT16)) {
+            UINT16 entry;
+            UINT32 type;
+            memcpy(&entry, data + position + i, sizeof(entry));
+            type = entry >> 12;
+            if (type == EFI_IMAGE_REL_BASED_HIGHADJ)
+                i += sizeof(UINT16); // The next entry is a part of this one
+            if (type != EFI_IMAGE_REL_BASED_HIGHLOW && type != EFI_IMAGE_REL_BASED_DIR64)
+                continue;
+            if (!count_address(image, (UINT64)block.VirtualAddress + (entry & 0x0FFF),
+                               type == EFI_IMAGE_REL_BASED_DIR64, counts))
+                return 0;
+        }
+        position += block.SizeOfBlock;
+    }
+    return 1;
+}
+
+// A TE header states either the base of the PE image it was made from, or the address of its own first byte. Nothing
+// in the header tells which, but the addresses in the image do, as they lead into it with the right base only
+static BASE_KIND find_base_kind(const IMAGE* image, ADDRESS_COUNTS* counts)
+{
+    if (!count_addresses(image, counts))
+        return BaseUnreadable;
+    if (counts->OutsideForPe < counts->OutsideForTe)
+        return BaseOfPe;
+    if (counts->OutsideForTe < counts->OutsideForPe)
+        return BaseOfTe;
+    if (counts->All != 0 && counts->OutsideForPe == counts->All)
+        return BaseElsewhere;
+    if (image->Header.ImageBase == 0)
+        return BaseZero;
+    return counts->All == 0 ? BaseUnchecked : BaseUndecided;
+}
+
+// Prints why the image base was chosen, or that it couldn't be
+static void report_base(BASE_KIND kind, const ADDRESS_COUNTS* counts, FIXUP fixup)
+{
+    static const char hint[] = "Its image base is left as it is.\n"
+                               "         If addresses in the PE image look wrong, try --fixup\n";
+    const UINT32 all = counts->All;
+
+    if (kind == BaseUnreadable)
+        fprintf(stderr, "warning: the relocations of the image are damaged%s%s",
+                fixup == FixupAuto ? ". " : "\n", fixup == FixupAuto ? hint : "");
+    if (fixup != FixupAuto) {
+        printf("The TE image base %s, as asked\n", fixup == FixupApply ? "is fixed up" : "is left as it is");
+        if ((fixup == FixupApply && kind == BaseOfPe) || (fixup == FixupSkip && kind == BaseOfTe))
+            fprintf(stderr, "warning: the addresses in the image say otherwise, it should be converted without %s\n",
+                    fixup == FixupApply ? "--fixup" : "--no-fixup");
+        return;
+    }
+    switch (kind) {
+        case BaseOfPe:
+            printf("The TE header states the base of the PE image: %" PRIu32 " of %" PRIu32 " addresses lead into it, "
+                   "%" PRIu32 " would after a fixup\n", all - counts->OutsideForPe, all, all - counts->OutsideForTe);
+            break;
+        case BaseOfTe:
+            printf("The TE header states the address of the TE image, fixed up: %" PRIu32 " of %" PRIu32
+                   " addresses lead into the image, %" PRIu32 " did before\n",
+                   all - counts->OutsideForTe, all, all - counts->OutsideForPe);
+            break;
+        case BaseZero:
+            printf("The image isn't linked for an address, its image base is left at 0\n");
+            break;
+        case BaseUndecided:
+            fprintf(stderr, "warning: the addresses in the image fit equally well with and without a fixup. %s", hint);
+            break;
+        case BaseElsewhere:
+            fprintf(stderr, "warning: no address in the image leads into it, with its image base fixed up or not. "
+                            "It is left as it is\n");
+            break;
+        case BaseUnchecked:
+            fprintf(stderr, "warning: the image has no addresses that can be checked against its image base. %s", hint);
+            break;
+        case BaseUnreadable: // Has its warning already
+            break;
+    }
+}
+
 // Convert function
 static UINT8 convert(const UINT8* te, size_t teSize, FIXUP fixup, UINT8** peOut, size_t* peOutSize)
 {
     IMAGE image;
+    ADDRESS_COUNTS counts;
+    BASE_KIND kind;
     UINT64 base;
     UINT8* pe;
     const UINT8 status = read_image(te, teSize, &image);
     if (status != ERR_SUCCESS)
         return status;
 
+    kind = find_base_kind(&image, &counts);
     base = image.Header.ImageBase;
-    if (fixup == FixupApply)
+    if (fixup == FixupApply || (fixup == FixupAuto && kind == BaseOfTe))
         base -= image.Cut;
 
     pe = (UINT8*)calloc(1, teSize + image.Cut);
@@ -549,6 +748,8 @@ static UINT8 convert(const UINT8* te, size_t teSize, FIXUP fixup, UINT8** peOut,
 
     *peOut = pe;
     *peOutSize = teSize + image.Cut;
+    report_base(kind, &counts, fixup);
+    printf("PE image base: %" PRIX64 "h\n", image.Is64Bit ? base : (UINT32)base);
     return ERR_SUCCESS;
 }
 
@@ -601,6 +802,19 @@ static UINT8 write_file(const char* path, const UINT8* data, size_t size)
     return ERR_SUCCESS;
 }
 
+// Reads the option in front of the file names. Returns 0 if there is no such option
+static int read_option(const char* text, FIXUP* fixup)
+{
+    // The help of older versions had --fixup, but the program took -fixup
+    if (strcmp(text, "-f") == 0 || strcmp(text, "--fixup") == 0 || strcmp(text, "-fixup") == 0)
+        *fixup = FixupApply;
+    else if (strcmp(text, "-n") == 0 || strcmp(text, "--no-fixup") == 0)
+        *fixup = FixupSkip;
+    else
+        return 0;
+    return 1;
+}
+
 // Main
 int main(int argc, char* argv[])
 {
@@ -608,20 +822,19 @@ int main(int argc, char* argv[])
     UINT8* pe = NULL;
     size_t teSize = 0;
     size_t peSize = 0;
-    FIXUP  fixup = FixupSkip;
+    FIXUP  fixup = FixupAuto;
     UINT8  status;
 
-    if (argc == 4 && (strcmp(argv[1], "-f") == 0 || strcmp(argv[1], "--fixup") == 0 || strcmp(argv[1], "-fixup") == 0))
-        fixup = FixupApply;
-    if (argc != (fixup == FixupApply ? 4 : 3)) {
+    // An option without both file names is a mistake, not a file name
+    if (argc < 3 || argc > 4 || read_option(argv[1], &fixup) != (argc == 4)) {
         // Print usage and exit
-        printf("TE2PE v0.1.4 - converts Terse Executable image file into PE32 image file\n\n"
-               "Usage: TE2PE [-f] te_file.bin pe_file.bin\n"
-               "Options: -f, --fixup    Apply TE image base fix-up for PE image entry point\n"
-               "                        The fixup is required for certain TE images\n"
-               "                        extracted from AMI AptioV-based UEFI binaries\n"
-               "                        Try this option if the resulting PE image\n"
-               "                        appears to have incorrect entry point offset\n");
+        printf("TE2PE v0.1.4 - converts a Terse Executable image into a PE32 or PE32+ image\n\n"
+               "Usage: TE2PE [-f | -n] te_file.bin pe_file.bin\n\n"
+               "The image base in a TE header is either the one of the PE image, or the address\n"
+               "of the TE image itself, which needs a fixup. The addresses in the image tell\n"
+               "which one it is, and there is a warning if they don't.\n\n"
+               "Options: -f, --fixup       Always fix up the image base\n"
+               "         -n, --no-fixup    Never fix up the image base\n");
         return ERR_INVALID_PARAMETER;
     }
 
