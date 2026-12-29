@@ -7,10 +7,16 @@ on:
   release:
     types: [published]
 
+# The token only reads the repository, except in the jobs, which upload their packages to a release
+permissions:
+  contents: read
+
 jobs:
   build_mac:
     name: Build on macOS
     runs-on: macos-latest
+    permissions:
+      contents: write
 
     steps:
     - uses: actions/checkout@v6
@@ -28,21 +34,32 @@ jobs:
       shell: bash
       run: ctest -C Release --output-on-failure --no-tests=error
     - name: Create dist directory
-      run: cmake -E make_directory ${{runner.workspace}}/dist
+      run: cmake -E make_directory dist
     - name: Archive everything
       working-directory: ${{runner.workspace}}/build
       shell: bash
       run: |
-          zip -qryj ../dist/te2pe_universal_mac.zip ./te2pe
+          TE2PE_VER=$(grep '^#define PROGRAM_VERSION' ../TE2PE/TE2PE.c | cut -d'"' -f2)
+          zip -qryj ../TE2PE/dist/te2pe_v${TE2PE_VER}_universal_mac.zip ./te2pe ../TE2PE/LICENSE
     - name: Upload to artifacts
       uses: actions/upload-artifact@v6
       with:
         name: macOS builds
-        path: ${{runner.workspace}}/dist/*.zip
+        path: dist/*.zip
+    - name: Upload to releases
+      if: github.event_name == 'release'
+      uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: dist/*.zip
+        tag: ${{ github.ref }}
+        file_glob: true
 
   build_linux:
     name: Build on Linux
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
     - uses: actions/checkout@v6
@@ -60,21 +77,32 @@ jobs:
       shell: bash
       run: ctest -C Release --output-on-failure --no-tests=error
     - name: Create dist directory
-      run: cmake -E make_directory ${{runner.workspace}}/dist
+      run: cmake -E make_directory dist
     - name: Archive everything
       working-directory: ${{runner.workspace}}/build
       shell: bash
       run: |
-          zip -qryj ../dist/te2pe_linux.zip ./te2pe
+          TE2PE_VER=$(grep '^#define PROGRAM_VERSION' ../TE2PE/TE2PE.c | cut -d'"' -f2)
+          zip -qryj ../TE2PE/dist/te2pe_v${TE2PE_VER}_linux.zip ./te2pe ../TE2PE/LICENSE
     - name: Upload to artifacts
       uses: actions/upload-artifact@v6
       with:
         name: Linux builds
-        path: ${{runner.workspace}}/dist/*.zip
+        path: dist/*.zip
+    - name: Upload to releases
+      if: github.event_name == 'release'
+      uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: dist/*.zip
+        tag: ${{ github.ref }}
+        file_glob: true
 
   build_freebsd:
     name: Build on FreeBSD
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
       - name: Setup VM
@@ -94,17 +122,28 @@ jobs:
             cmake ..
             cmake --build . --config Release
             ctest --output-on-failure --no-tests=error
-            zip -qryj ../dist/te2pe_freebsd.zip ./te2pe
+            TE2PE_VER=$(grep '^#define PROGRAM_VERSION' ../TE2PE.c | cut -d'"' -f2)
+            zip -qryj ../dist/te2pe_v${TE2PE_VER}_freebsd.zip ./te2pe ../LICENSE
             EOF
       - name: Upload to artifacts
         uses: actions/upload-artifact@v6
         with:
           name: FreeBSD builds
           path: dist/*.zip
-          
+      - name: Upload to releases
+        if: github.event_name == 'release'
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: dist/*.zip
+          tag: ${{ github.ref }}
+          file_glob: true
+
   build_windows_x86:
     name: Build on Windows x86
     runs-on: windows-2022
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v6
       - name: Install v141_xp toolset
@@ -135,14 +174,23 @@ jobs:
         shell: bash
         run: ctest -C Release --output-on-failure --no-tests=error
       - name: Create dist directory
-        run: cmake -E make_directory ${{runner.workspace}}/dist
+        run: cmake -E make_directory dist
       - name: Archive everything
         working-directory: ${{runner.workspace}}/build/Release
         shell: bash
         run: |
-          7z a ../../dist/te2pe_win32.zip TE2PE.exe
+          TE2PE_VER=$(grep '^#define PROGRAM_VERSION' ../../TE2PE/TE2PE.c | cut -d'"' -f2)
+          7z a ../../TE2PE/dist/TE2PE_v${TE2PE_VER}_win32.zip TE2PE.exe ../../TE2PE/LICENSE
       - name: Upload to artifacts
         uses: actions/upload-artifact@v6
         with:
           name: Windows x86 builds
-          path: ${{runner.workspace}}\dist\*.zip
+          path: dist/*.zip
+      - name: Upload to releases
+        if: github.event_name == 'release'
+        uses: svenstaro/upload-release-action@v2
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: dist/*.zip
+          tag: ${{ github.ref }}
+          file_glob: true

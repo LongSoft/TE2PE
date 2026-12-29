@@ -262,6 +262,9 @@ typedef struct _EFI_IMAGE_BASE_RELOCATION {
 // Type of a firmware file section that holds a TE image
 #define EFI_SECTION_TE 0x12
 
+// CI takes the version for the names of the packages from here
+#define PROGRAM_VERSION "0.2.0"
+
 // Return values
 #define ERR_SUCCESS 0
 #define ERR_OUT_OF_MEMORY 1
@@ -886,7 +889,7 @@ int main(int argc, char* argv[])
     // An option without both file names is a mistake, not a file name
     if (argc < 3 || argc > 4 || read_option(argv[1], &fixup) != (argc == 4)) {
         // Print usage and exit
-        printf("TE2PE v0.2.0 - converts a Terse Executable image into a PE32 or PE32+ image\n\n"
+        printf("TE2PE v" PROGRAM_VERSION " - converts a Terse Executable image into a PE32 or PE32+ image\n\n"
                "Usage: TE2PE [-f | -n] te_file.bin pe_file.bin\n\n"
                "The image base in a TE header is either the one of the PE image, or the address\n"
                "of the TE image itself, which needs a fixup. The addresses in the image tell\n"
