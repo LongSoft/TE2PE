@@ -7,16 +7,13 @@ on:
   release:
     types: [published]
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   build_mac:
     name: Build on macOS
     runs-on: macos-latest
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v6
     - name: Create build directory
       run: cmake -E make_directory ${{runner.workspace}}/build
     - name: Configure everything
@@ -26,6 +23,10 @@ jobs:
       working-directory: ${{runner.workspace}}/build
       shell: bash
       run: cmake --build . --config Release
+    - name: Test everything
+      working-directory: ${{runner.workspace}}/build
+      shell: bash
+      run: ctest -C Release --output-on-failure --no-tests=error
     - name: Create dist directory
       run: cmake -E make_directory ${{runner.workspace}}/dist
     - name: Archive everything
@@ -34,7 +35,7 @@ jobs:
       run: |
           zip -qryj ../dist/te2pe_universal_mac.zip ./te2pe
     - name: Upload to artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: macOS builds
         path: ${{runner.workspace}}/dist/*.zip
@@ -44,7 +45,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v6
     - name: Create build directory
       run: cmake -E make_directory ${{runner.workspace}}/build
     - name: Configure everything
@@ -54,6 +55,10 @@ jobs:
       working-directory: ${{runner.workspace}}/build
       shell: bash
       run: cmake --build . --config Release
+    - name: Test everything
+      working-directory: ${{runner.workspace}}/build
+      shell: bash
+      run: ctest -C Release --output-on-failure --no-tests=error
     - name: Create dist directory
       run: cmake -E make_directory ${{runner.workspace}}/dist
     - name: Archive everything
@@ -62,7 +67,7 @@ jobs:
       run: |
           zip -qryj ../dist/te2pe_linux.zip ./te2pe
     - name: Upload to artifacts
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: Linux builds
         path: ${{runner.workspace}}/dist/*.zip
@@ -71,43 +76,64 @@ jobs:
     name: Build on FreeBSD
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Build on FreeBSD inside Ubuntu VM
-        id: test
-        uses: cross-platform-actions/action@v0.27.0
+      - uses: actions/checkout@v6
+      - name: Setup VM
+        uses: cross-platform-actions/action@v1.6.0
         with:
           operating_system: freebsd
-          version: '13.3'
-          shell: sh
-          run: |
-            sudo pkg install -y zip cmake
+          version: '14.5'
+      - name: Build and test
+        shell: cpa.sh {0}
+        run: |
+            sh << 'EOF'
+            set -e
+            sudo pkg install -y zip cmake python3
             mkdir dist
             mkdir build
             cd build
             cmake ..
             cmake --build . --config Release
+            ctest --output-on-failure --no-tests=error
             zip -qryj ../dist/te2pe_freebsd.zip ./te2pe
+            EOF
       - name: Upload to artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: FreeBSD builds
           path: dist/*.zip
           
   build_windows_x86:
     name: Build on Windows x86
-    runs-on: windows-2019
+    runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v3 
+      - uses: actions/checkout@v6
+      - name: Install v141_xp toolset
+        shell: powershell
+        run: |
+          Set-Location "C:\Program Files (x86)\Microsoft Visual Studio\Installer\"
+          $InstallPath = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
+          $WorkLoads = '--add Microsoft.VisualStudio.Component.WinXP'
+          $Arguments = ('/c', "vs_installer.exe", 'modify', '--installPath', "`"$InstallPath`"", $WorkLoads, '--quiet', '--norestart', '--nocache')
+          $process = Start-Process -FilePath cmd.exe -ArgumentList $Arguments -Wait -PassThru -WindowStyle Hidden
+          # 3010 asks for a restart, which the toolset works without
+          if ($process.ExitCode -notin 0, 3010) {
+              Write-Host "components were not installed"
+              exit 1
+          }
       - name: Create build directory
         run: cmake -E make_directory ${{runner.workspace}}/build
       - name: Configure everything
         shell: bash
         working-directory: ${{runner.workspace}}/build
-        run: cmake -G "Visual Studio 16 2019" -A Win32 -T "v141_xp" -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded" ../TE2PE/
+        run: cmake -G "Visual Studio 17 2022" -A Win32 -T "v141_xp" -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded" ../TE2PE/
       - name: Build everything
         working-directory: ${{runner.workspace}}/build
         shell: bash
         run: cmake --build . --config Release
+      - name: Test everything
+        working-directory: ${{runner.workspace}}/build
+        shell: bash
+        run: ctest -C Release --output-on-failure --no-tests=error
       - name: Create dist directory
         run: cmake -E make_directory ${{runner.workspace}}/dist
       - name: Archive everything
@@ -116,7 +142,7 @@ jobs:
         run: |
           7z a ../../dist/te2pe_win32.zip TE2PE.exe
       - name: Upload to artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Windows x86 builds
           path: ${{runner.workspace}}\dist\*.zip
